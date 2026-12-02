@@ -1,0 +1,19 @@
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Docs & archives
+*.docx
+*.pdf
+*.zip
+
+# Local env / credentials
+.env
+.env.*
+*.pem
+*.key
+terraform.tfstate*

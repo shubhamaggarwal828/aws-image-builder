@@ -1,28 +1,33 @@
-Description: AWS CloudFormation template for Amazon EC2 Image Builder pipeline with a web server component
+AWSTemplateFormatVersion: "2010-09-09"
+Description: IAM Roles and Instance Profile for EC2 Image Builder and Lifecycle Policies
+
 Parameters:
+  ScriptsBucket:
+    Type: String
+    Description: S3 bucket name hosting Image Builder build scripts
+  LogsBucket:
+    Type: String
+    Default: ""
+    Description: Optional S3 bucket name for Image Builder execution logs
   owner:
     Type: String
-    Default: 'Shubham'
+    Default: "Shubham"
   ownerOrg:
     Type: String
-    Default: 'TTN'
+    Default: "TTN"
   environment:
     Type: String
-    Default: 'POC'
+    Default: "POC"
     AllowedValues:
       - POC
       - dev
       - prod
 
-Resources:
-  builderProfile0:
-    Type: AWS::IAM::InstanceProfile
-    DependsOn:
-      - builderRole0
-    Properties:
-      Roles: 
-        - !Ref builderRole0
+Conditions:
+  HasLogsBucket: !Not [!Equals [!Ref LogsBucket, ""]]
 
+Resources:
+  # IAM Role attached to temporary EC2 instances launched by Image Builder
   builderRole0:
     Type: AWS::IAM::Role
     Properties:
@@ -34,22 +39,85 @@ Resources:
               Service:
                 - ec2.amazonaws.com
             Action:
-              - 'sts:AssumeRole'
-      ManagedPolicyArns: 
+              - sts:AssumeRole
+      ManagedPolicyArns:
         - arn:aws:iam::aws:policy/EC2InstanceProfileForImageBuilder
         - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
-        - arn:aws:iam::aws:policy/AmazonS3FullAccess
-
+      Policies:
+        - PolicyName: ImageBuilderScriptsS3Read
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub "arn:aws:s3:::${ScriptsBucket}"
+                  - !Sub "arn:aws:s3:::${ScriptsBucket}/*"
+        - !If
+          - HasLogsBucket
+          - PolicyName: ImageBuilderS3LogsWrite
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - s3:PutObject
+                  Resource:
+                    - !Sub "arn:aws:s3:::${LogsBucket}/*"
+          - !Ref AWS::NoValue
       Tags:
         - Key: owner
           Value: !Ref owner
-        - Key: managed by
+        - Key: managed_by
           Value: !Ref ownerOrg
         - Key: environment
           Value: !Ref environment
-      
+
+  builderProfile0:
+    Type: AWS::IAM::InstanceProfile
+    DependsOn: builderRole0
+    Properties:
+      Roles:
+        - !Ref builderRole0
+
+  # Execution Role used by Image Builder Lifecycle Policies to deprecate/delete old AMIs
+  lifecycleRole0:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - imagebuilder.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/EC2ImageBuilderLifecycleExecutionPolicy
+      Tags:
+        - Key: owner
+          Value: !Ref owner
+        - Key: managed_by
+          Value: !Ref ownerOrg
+        - Key: environment
+          Value: !Ref environment
+
 Outputs:
   InstanceProfile:
+    Description: Instance profile name for Image Builder InfrastructureConfiguration
     Value: !Ref builderProfile0
-    Export: 
-      Name: !Sub '${AWS::StackName}-profile'
+    Export:
+      Name: !Sub "${AWS::StackName}-profile"
+  BuilderRoleArn:
+    Description: ARN of the EC2 Image Builder instance role
+    Value: !GetAtt builderRole0.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-builder-role-arn"
+  LifecycleRoleArn:
+    Description: ARN of the Image Builder Lifecycle Policy execution role
+    Value: !GetAtt lifecycleRole0.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-lifecycle-role-arn"

@@ -1,8 +1,10 @@
-Description: AWS CloudFormation template for Amazon EC2 Image Builder pipeline with a web server component
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Security Group for EC2 Image Builder temporary build and test instances
+
 Parameters:
   vpcId:
     Type: AWS::EC2::VPC::Id
-
+    Description: VPC where Image Builder temporary instances will launch
   owner:
     Type: String
     Default: "Shubham"
@@ -18,22 +20,34 @@ Parameters:
       - prod
 
 Resources:
+  # No inbound SSH (22) needed: EC2 Image Builder orchestrates over SSM (outbound HTTPS 443)
   builderSg0:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: Security group for ec2 image builder
+      GroupDescription: Security group for EC2 Image Builder (outbound HTTPS for SSM, S3, and repos)
       VpcId: !Ref vpcId
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: Outbound HTTPS for SSM, S3, and package repositories
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: Outbound HTTP for OS package mirrors if required
       Tags:
         - Key: owner
           Value: !Ref owner
-        - Key: managed by
+        - Key: managed_by
           Value: !Ref ownerOrg
         - Key: environment
           Value: !Ref environment
 
 Outputs:
   builderSg0:
+    Description: Security Group ID for EC2 Image Builder
     Value: !Ref builderSg0
-    Export: 
-      Name: !Sub '${AWS::StackName}-builder'
-
+    Export:
+      Name: !Sub "${AWS::StackName}-builder"

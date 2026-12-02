@@ -1,247 +1,96 @@
-# EC2 Image Builder Pipeline using CloudFormation
+# AWS EC2 Image Builder Golden AMI Factory (AL2023: General, CIS Level 1, CIS Level 2)
 
-This project sets up an automated EC2 Image Builder pipeline using **AWS CloudFormation**. 
+One-command **Amazon Linux 2023** Golden AMI pipeline built with **AWS EC2 Image Builder**, **AWS CloudFormation**, **Amazon S3**, **OpenSCAP**, and **Trivy / Amazon Inspector**.
 
----
+Use `./golden-ami.sh` with `--general`, `--cis1`, or `--cis2` to deploy the CloudFormation stacks, build & harden the AMI, reboot and run compliance + vulnerability scans, and publish the verified AMI ID (and optionally update an SSM Parameter for Auto Scaling Group patching).
 
-## 📦 Overview
-
-This CloudFormation template automates the creation of a golden AMI using **EC2 Image Builder**. It supports:
-
-- Custom base AMIs
-- Cross-account AMI sharing
-- Multiple architectures (x86_64 / ARM64)
-- Tagging, logging, and version control
-
----
-
-## 🛠️ Technologies Used
-
-- **AWS CloudFormation**
-- **EC2 Image Builder**
-- **IAM Roles and Policies**
-- **Amazon S3** (for storing scripts/components)
-- **Amazon SNS** (optional for notifications)
-
----
-
-## 🚀 Getting Started
-
-### 1. Prerequisites
-
-- AWS CLI configured
-- Proper IAM permissions to deploy EC2 Image Builder resources
-- S3 bucket for custom components
-
-### 2. Uplaod the scripts to the S3 using the upload-to-s3.sh
-
- - configure the parameters in the upload-to-s3.sh 
-    - S3_BUCKET="awsbucketforttn"
-    - S3_PREFIX="imagebuilder/scripts"
-    - LOCAL_SCRIPT_DIR="./scripts"
-- These scripts will be used to create the custom component that we will create and apply on the golden image 
- **Making Changes - Adding More Scripts** 
-    - The main.sh is used as the main script runner if you want to add more files add the files to the script folder and link them in the main.sh
-
-### 3. Creating IAM Role
-
-
----
-
-```yaml
-# Description: AWS CloudFormation template for Amazon EC2 Image Builder pipeline with a web server component
-
-Parameters:
-  owner:
-    Type: String
-    Default: 'Shubham'
-
-  ownerOrg:
-    Type: String
-    Default: 'TTN'
-
-  environment:
-    Type: String
-    Default: 'POC'
-    AllowedValues:
-      - POC
-      - dev
-      - prod
-
-Resources:
-
-  # Instance Profile to attach to EC2 instances launched by Image Builder
-  builderProfile0:
-    Type: AWS::IAM::InstanceProfile
-    DependsOn:
-      - builderRole0
-    Properties:
-      Roles: 
-        - !Ref builderRole0
-
-  # IAM Role for EC2 Image Builder instances
-  builderRole0:
-    Type: AWS::IAM::Role
-    Properties:
-      AssumeRolePolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service:
-                - ec2.amazonaws.com  # Allows EC2 instances to assume this role
-            Action:
-              - 'sts:AssumeRole'
-
-      ManagedPolicyArns: 
-        - arn:aws:iam::aws:policy/EC2InstanceProfileForImageBuilder  # Grants required Image Builder permissions
-        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore       # Allows SSM access for automation
-        - arn:aws:iam::aws:policy/AmazonS3FullAccess                 # Full S3 access (for scripts, logs, artifacts)
-
-      Tags:
-        - Key: owner
-          Value: !Ref owner
-        - Key: managed by
-          Value: !Ref ownerOrg
-        - Key: environment
-          Value: !Ref environment
-
-Outputs:
-  InstanceProfile:
-    Value: !Ref builderProfile0
-    Export: 
-      Name: !Sub '${AWS::StackName}-profile'
+```text
+./golden-ami.sh --cis1 --bucket <bucket> --wait
+   │
+   ├─► Build Phase       : Update AL2023 -> Apply general / cis1 / cis2 (+ optional web server) -> Reboot
+   ├─► Validate Phase    : Verify sshd, SSM, auditd, chrony -> Post-reboot OpenSCAP audit -> Upload reports to S3
+   ├─► Snapshot          : Create candidate AMI
+   ├─► Test & CVE Gate   : Boot separate test EC2 -> Verify services -> Run Trivy CVE scan (+ optional Inspector)
+   └─► Publish           : Distribute Golden AMI (cross-account optional) -> Print AMI ID -> Update SSM Parameter
 ```
 
 ---
 
-### 📚 References
+## Hardening Profiles
 
-- **[AWS::IAM::Role – CloudFormation Docs](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-resource-iam-role.html)**
-- **[AWS::IAM::InstanceProfile – CloudFormation Docs](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-resource-iam-instanceprofile.html)**
-- **[IAM Policies for EC2 Image Builder](https://docs.aws.amazon.com/imagebuilder/latest/userguide/image-builder-permissions.html)**
-- **[Best Practices for IAM Roles](https://docs.aws.amazon.com/IAM/latest/UserGuide/best-practices.html)**
-
----
-
-### 4. Creating Security Group
+| Flag | Profile (`HardeningProfile`) | What It Enforces | Best For |
+| :--- | :--- | :--- | :--- |
+| **`--general`** | `general` | SSH hardening (`sshd_config.d`), kernel/network `sysctl` hardening, `auditd` + `chronyd`, SSM verification | Everyday workloads needing a clean, low-friction hardened baseline |
+| **`--cis1`** | `cis-level1` | `general` + OpenSCAP **CIS AL2023 Level 1 Server** (`xccdf_org.ssgproject.content_profile_cis_server_l1`) remediation + post-reboot audit | Production workloads balancing security benchmarks with broad app compatibility |
+| **`--cis2`** | `cis-level2` | `general` + OpenSCAP **CIS AL2023 Level 2 Server** (`xccdf_org.ssgproject.content_profile_cis`) remediation + unused kernel module blacklisting + core-dump restrictions + post-reboot audit | Regulated / high-security environments (PCI-DSS, HIPAA, strict compliance) |
 
 ---
 
-```yaml
-# Description: AWS CloudFormation template for Amazon EC2 Image Builder pipeline with a web server component
+## Vulnerability Scanning: Trivy Gate + Native Amazon Inspector
 
-Parameters:
-  vpcId:
-    Type: AWS::EC2::VPC::Id  # Reference to existing VPC where the security group will be created
+AWS has its own native vulnerability scanning service (**Amazon Inspector**), and EC2 Image Builder integrates with both approaches:
 
-  owner:
-    Type: String
-    Default: "Shubham"
+1. **Pre-Publish CVE Gate via Trivy (Enabled by default, \$0 extra AWS cost):**
+   During the Image Builder `test` phase, [vuln-scan.sh](scripts/hardening/vuln-scan.sh) runs on a separate test EC2 instance booted from the candidate AMI, uploads JSON/table CVE reports to S3 (when `--logs-bucket` is provided), and **blocks publishing** if fixable CVEs match `--fail-on-cve` (default: `CRITICAL`; supports `NONE`, `CRITICAL`, or `HIGH,CRITICAL`). Because it runs on the test instance after the candidate snapshot is captured, zero scanner binaries remain in your published Golden AMI.
+2. **AWS Native Amazon Inspector (`--inspector`):**
+   Passing `--inspector` sets `ImageScanningConfiguration.ImageScanningEnabled: true` on `AWS::ImageBuilder::ImagePipeline`, enabling native AWS Inspector scanning (requires Amazon Inspector EC2 scanning enabled in your AWS account; standard Inspector pricing applies after AWS's trial window).
 
-  ownerOrg:
-    Type: String
-    Default: "TTN"
+---
 
-  environment:
-    Type: String
-    Default: "POC"
-    AllowedValues:
-      - POC
-      - dev
-      - prod
+## Quick Start (`./golden-ami.sh`)
 
-Resources:
+```bash
+chmod +x golden-ami.sh upload-to-s3.sh scripts/*.sh scripts/hardening/*.sh
 
-  # Security Group for EC2 Image Builder infrastructure
-  builderSg0:
-    Type: AWS::EC2::SecurityGroup
-    Properties:
-      GroupDescription: Security group for ec2 image builder
-      VpcId: !Ref vpcId  # Ensure the security group is associated with your chosen VPC
+# 1. General hardened AL2023 AMI (auto-detects default VPC/subnet, builds & waits for AMI ID)
+./golden-ami.sh --general --bucket <your-scripts-bucket> --wait
 
-      # Add custom ingress/egress rules here if needed
-      # SecurityGroupIngress:
-      #   - IpProtocol: tcp
-      #     FromPort: 80
-      #     ToPort: 80
-      #     CidrIp: 0.0.0.0/0
+# 2. CIS Level 1 AL2023 AMI with compliance & CVE reports saved to S3
+./golden-ami.sh --cis1 --bucket <your-scripts-bucket> --logs-bucket <your-logs-bucket> --wait
 
-      Tags:
-        - Key: owner
-          Value: !Ref owner
-        - Key: managed by
-          Value: !Ref ownerOrg
-        - Key: environment
-          Value: !Ref environment
+# 3. CIS Level 2 AL2023 AMI with Inspector enabled, HIGH/CRITICAL CVE gate, and SSM parameter output
+./golden-ami.sh \
+  --cis2 \
+  --bucket <your-scripts-bucket> \
+  --logs-bucket <your-logs-bucket> \
+  --inspector \
+  --fail-on-cve HIGH,CRITICAL \
+  --ssm-param /golden-ami/al2023/cis2/latest \
+  --wait
+```
 
-Outputs:
-  builderSg0:
-    Value: !Ref builderSg0
-    Export: 
-      Name: !Sub '${AWS::StackName}-builder'
+Run `./golden-ami.sh --help` for all flags (`--vpc`, `--subnet`, `--region`, `--arch arm64`, `--web apache|nginx`, `--target-account`, `--version`, `--debug-on-fail`).
+
+---
+
+## Repository Structure
+
+```text
+aws-image-builder/
+├── golden-ami.sh                            # Single CLI entrypoint (--general | --cis1 | --cis2)
+├── upload-to-s3.sh                          # Uploads ./scripts to your S3 scripts bucket
+├── scripts/
+│   ├── main.sh                              # Entrypoint (routes profile + optional apps)
+│   ├── hardening/
+│   │   ├── general.sh                       # SSH, sysctl, auditd, chrony, SSM baseline
+│   │   ├── cis-level1.sh                    # OpenSCAP CIS Level 1 Server remediation
+│   │   ├── cis-level2.sh                    # OpenSCAP CIS Level 2 Server + kernel/module hardening
+│   │   ├── verify-compliance.sh             # Post-reboot validation, OpenSCAP audit & S3 upload
+│   │   └── vuln-scan.sh                     # Test-phase Trivy CVE gate & S3 report upload
+│   ├── install-apache.sh                    # Optional Apache HTTP Server
+│   ├── install-nginx.sh                     # Optional Nginx
+│   └── install-postgres.sh                  # Optional PostgreSQL
+└── cloudformation/
+    ├── iam.yml                              # Instance profile (SSM + scoped S3) & lifecycle role
+    ├── security-group.yml                   # Egress-only SG (no inbound SSH port 22 needed)
+    └── builder.yml                          # Infra, component (with Reboot + CVE gate), recipe, pipeline, lifecycle
 ```
 
 ---
 
-### 📚 References
+## Important Notes & Caveats
 
-- **[AWS::EC2::SecurityGroup – CloudFormation Docs](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-properties-ec2-security-group.html)**
-- **[Amazon VPC Security Groups](https://docs.aws.amazon.com/vpc/latest/userguide/VPC_SecurityGroups.html)**
-- **[Best Practices for Security Groups](https://docs.aws.amazon.com/vpc/latest/userguide/VPC_SecurityGroups.html#SecurityGroupRules)**
-
----
-
----
-
-## ✅ Pros of EC2 Image Builder (Detailed)
-
-| Feature | Description |
-|--------|-------------|
-| ✅ **Fully Managed & Native AWS Service** | No need to install or manage additional tools. Works seamlessly with other AWS services like CloudWatch, SSM, IAM, and SNS. |
-| ✅ **Secure and Compliant AMI Pipeline** | Enforces best practices via component validation, IAM control, and integrated logs. Supports AWS Inspector, Patch Manager, and more. |
-| ✅ **Cross-Account AMI Sharing** | Out-of-the-box support for sharing AMIs across multiple AWS accounts using Image Builder distribution settings. |
-| ✅ **Supports Scheduling & Versioning** | You can set daily/weekly/monthly build schedules. AMI versioning is automatic with easy rollback capabilities. |
-| ✅ **Integrated with AWS Systems Manager (SSM)** | Reuse existing SSM documents or scripts as components, with centralized logging and inventory via SSM Agent. |
-| ✅ **Reduced Human Error** | Declarative YAML/JSON-based definitions with CloudFormation/CDK support help reduce manual steps. |
-| ✅ **Tighter Security** | Builder instances run temporarily in isolated environments with defined build lifecycles and auto-termination. |
-| ✅ **Automatic Cleanup** | Temporary infrastructure (like EC2 builder instances) is automatically shut down post-build. No dangling resources. |
-| ✅ **Cost-Efficient for Simple Workflows** | Pay only for the short-lived resources. No always-on servers required. |
-
----
-
-## ❌ Cons of EC2 Image Builder (Detailed)
-
-| Limitation | Description |
-|------------|-------------|
-| ❌ **Limited Customization** | Compared to Packer, it's harder to implement deeply customized workflows. You’re bound to the structure AWS provides (e.g., build/test/distribute stages). |
-| ❌ **Slower Iteration Cycles** | Builds can take **10–30 minutes** for minor changes due to instance provisioning, testing, and distribution steps. |
-| ❌ **No Local Debugging** | Unlike Packer, you can't test builds locally. You need to deploy to AWS to test even simple script updates. |
-| ❌ **AWS-Only Ecosystem** | Image Builder is only for AWS. No multi-cloud/multi-provider support. If you're hybrid or multi-cloud, Packer is more flexible. |
-| ❌ **Fewer Community Modules** | Unlike Packer's ecosystem (which has many ready-to-use modules), Image Builder relies on self-created components or basic SSM scripts. |
-| ❌ **Approval Steps Require Extra Setup** | No built-in manual approval step (like CodePipeline). You’d need to build that separately using SNS + Lambda + approval logic. |
-| ❌ **No Built-in CI/CD Integration** | Image Builder doesn’t natively integrate with GitHub/GitLab/Bitbucket. Requires external pipelines or triggering via CLI/API/CloudWatch Events. |
-| ❌ **Output Visibility is Basic** | Logs are sent to CloudWatch Logs, but not as intuitive or visual as Packer's CLI output or GitHub Actions. No progress bar or step-by-step shell view. |
-
----
-
-## 🧭 Typical EC2 Image Builder Workflow
-
-1. **Define pipeline**  
-   YAML or JSON via CloudFormation or UI. Includes source AMI, components, test phase, and distribution settings.
-
-2. **Pipeline Trigger**  
-   - Scheduled (e.g., nightly builds)
-   - Manual trigger via AWS Console / CLI
-   - Event-driven (e.g., via CloudWatch or Lambda)
-
-3. **Image Build**  
-   EC2 Image Builder launches a temporary EC2 instance → installs components → runs validation tests → creates AMI.
-
-4. **Image Distribution**  
-   Automatically shares the AMI across accounts or regions as configured. Supports naming and versioning.
-
-5. **Cleanup**  
-   Temporary build resources (EC2, volumes, etc.) are auto-deleted after completion.
-
----
+- **Immutability on updates:** EC2 Image Builder Components and Recipes are immutable per semantic version. If you modify `cloudformation/builder.yml` (the component or recipe definition), bump `--version 1.0.1`. If you only modify scripts under `scripts/`, `./golden-ami.sh` uploads the updated scripts to S3 so you don't need to bump `--version`.
+- **Single-volume CIS partitioning rules:** CIS benchmarks check for separate mount partitions (`/tmp`, `/var`, `/var/log`, `/var/log/audit`, `/home`). Single-volume AMIs cannot auto-remediate partition layouts via `oscap --remediate`, so the OpenSCAP runner treats exit code `2` (remaining/non-applicable rules) as non-fatal while failing on exit code `1` (scanner error).
+- **Cross-account encrypted AMIs:** `builder.yml` defaults `EncryptRootVolume=true` using the account's default EBS encryption key. If passing `--target-account`, either override `EncryptRootVolume=false` in CloudFormation or configure a shared Customer Managed KMS Key (`KmsKeyId`), since default `aws/ebs` snapshots cannot be shared cross-account.
+- **Debugging failed builds:** Pass `--debug-on-fail` (`TerminateInstanceOnFailure=false`) so Image Builder keeps failed temporary instances running for inspection via **AWS SSM Session Manager**.

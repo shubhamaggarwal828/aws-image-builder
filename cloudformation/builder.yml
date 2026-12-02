@@ -1,22 +1,126 @@
-Description: AWS CloudFormation template for Amazon EC2 Image Builder pipeline with a web server component
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Automated EC2 Image Builder Golden AMI Pipeline (AL2023 General, CIS Level 1, CIS Level 2)
+
 Parameters:
-  ImageRecipeArn:
-    Type: String
   iamStack:
     Type: String
-    Default: test
-  ParentImage:
-    Type: String
-    Default: ami-071226ecf16aa7d96
-  ComponentArn:
-    Type: String
-    Default: arn:aws:imagebuilder:us-east-1:148761653007:component/mycustomcomponent/1.0.6/1
+    Default: imagebuilder-iam
+    Description: Name of the deployed IAM CloudFormation stack
   sgStack:
     Type: String
-    Default: builder-sg
-  version:
+    Default: imagebuilder-sg
+    Description: Name of the deployed Security Group CloudFormation stack
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Subnet ID with outbound connectivity (IGW/NAT or SSM+S3 VPC Endpoints)
+  Architecture:
     Type: String
-    Default: 1.0.6
+    Default: x86
+    AllowedValues:
+      - x86
+      - arm64
+    Description: Target CPU architecture when using the default Amazon Linux 2023 base image
+  ParentImage:
+    Type: String
+    Default: ""
+    Description: Optional custom base AMI ID or Image Builder ARN (defaults to latest AL2023 in region)
+  HardeningProfile:
+    Type: String
+    Default: general
+    AllowedValues:
+      - general
+      - cis-level1
+      - cis-level2
+    Description: Hardening baseline applied to the Golden AMI
+  WebServer:
+    Type: String
+    Default: none
+    AllowedValues:
+      - none
+      - apache
+      - nginx
+    Description: Optional web server baked into the Golden AMI
+  FailOnCveSeverity:
+    Type: String
+    Default: CRITICAL
+    AllowedValues:
+      - NONE
+      - CRITICAL
+      - HIGH,CRITICAL
+    Description: Fail test phase and block AMI publishing if Trivy finds fixable CVEs at these severities
+  EnableInspectorScan:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Enable AWS native Amazon Inspector scanning on the pipeline (requires Inspector enabled in account)
+  ScriptsBucket:
+    Type: String
+    Description: S3 bucket name hosting your build scripts (must match iamStack ScriptsBucket)
+  ScriptsPrefix:
+    Type: String
+    Default: "imagebuilder/scripts"
+    Description: S3 key prefix containing main.sh and modular install/hardening scripts
+  LogsBucket:
+    Type: String
+    Default: ""
+    Description: Optional S3 bucket for Image Builder logs, OpenSCAP reports, and CVE reports
+  SnsTopicArn:
+    Type: String
+    Default: ""
+    Description: Optional SNS Topic ARN for pipeline status notifications
+  TargetAccountId:
+    Type: String
+    Default: ""
+    Description: Optional secondary AWS Account ID to share the Golden AMI with
+  InstanceType:
+    Type: String
+    Default: "t3.micro"
+    Description: EC2 instance type for temporary build and test instances (e.g. t3.micro or t4g.micro)
+  RootVolumeSize:
+    Type: Number
+    Default: 12
+    MinValue: 8
+    MaxValue: 16000
+    Description: Root EBS volume size (GiB, gp3) for the resulting Golden AMI
+  EncryptRootVolume:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Encrypt root EBS volume in the resulting Golden AMI
+  TerminateInstanceOnFailure:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Set to false temporarily when debugging failed builds via SSM Session Manager
+  ScheduleExpression:
+    Type: String
+    Default: "cron(0 2 ? * SUN *)"
+    Description: Cron expression for scheduled rebuilds (weekly Sunday 02:00 UTC)
+  EnableLifecyclePolicy:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Automatically expire old AMIs and snapshots created by this recipe
+  LifecycleRetentionDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+  LifecycleRetainCount:
+    Type: Number
+    Default: 3
+    MinValue: 1
+  Version:
+    Type: String
+    Default: "1.0.0"
+    Description: Semantic version for the Component and Image Recipe
   owner:
     Type: String
     Default: "Shubham"
@@ -31,99 +135,249 @@ Parameters:
       - dev
       - prod
 
+Conditions:
+  HasCustomParent: !Not [!Equals [!Ref ParentImage, ""]]
+  HasLogsBucket: !Not [!Equals [!Ref LogsBucket, ""]]
+  HasSnsTopic: !Not [!Equals [!Ref SnsTopicArn, ""]]
+  HasTargetAccount: !Not [!Equals [!Ref TargetAccountId, ""]]
+  CreateLifecyclePolicy: !Equals [!Ref EnableLifecyclePolicy, "true"]
+
 Resources:
   infra0:
     Type: AWS::ImageBuilder::InfrastructureConfiguration
     Properties:
+      Name: !Sub "${AWS::StackName}-infra"
+      Description: !Sub "Infrastructure configuration for ${HardeningProfile} Golden AMI builds"
       InstanceProfileName: !ImportValue
-        "Fn::Sub": "${iamStack}-profile"
-      Description: "Creating infrastructure for the purpose of making AMI"
+        Fn::Sub: "${iamStack}-profile"
       InstanceTypes:
-        - "t2.micro"
-      Name: !Sub "${AWS::StackName}-instance"
+        - !Ref InstanceType
       SecurityGroupIds:
         - !ImportValue
-          "Fn::Sub": "${sgStack}-builder"
-      SubnetId: "subnet-085b3bdec84a081f2"
-      TerminateInstanceOnFailure: true
+          Fn::Sub: "${sgStack}-builder"
+      SubnetId: !Ref SubnetId
+      TerminateInstanceOnFailure: !Equals [!Ref TerminateInstanceOnFailure, "true"]
+      SnsTopicArn: !If [HasSnsTopic, !Ref SnsTopicArn, !Ref "AWS::NoValue"]
+      Logging: !If
+        - HasLogsBucket
+        - S3Logs:
+            S3BucketName: !Ref LogsBucket
+            S3KeyPrefix: !Sub "imagebuilder-logs/${AWS::StackName}"
+        - !Ref AWS::NoValue
       Tags:
         owner: !Ref owner
         managed_by: !Ref ownerOrg
         environment: !Ref environment
+        hardening_profile: !Ref HardeningProfile
 
   component0:
     Type: AWS::ImageBuilder::Component
     Properties:
-      Name: "MyCustomComponent"
-      Platform: "Linux"
-      Version: !Ref version
-      Description: "Executes custom shell scripts during image build"
-      ChangeDescription: "Initial version"
+      Name: !Sub "${AWS::StackName}-hardening-component"
+      Platform: Linux
+      Version: !Ref Version
+      Description: !Sub "Applies ${HardeningProfile} hardening, runs compliance & CVE checks before publishing"
+      ChangeDescription: !Sub "Profile ${HardeningProfile}, WebServer ${WebServer}, CVE Gate ${FailOnCveSeverity}"
       Data: !Sub |
-        name: HelloWorldBuildDocument
-        description: This is hello world build document.
+        name: GoldenAmiHardeningPipeline
+        description: Build, harden, reboot, validate compliance, run CVE scan, and gate AMI publishing.
         schemaVersion: 1.0
         phases:
           - name: build
             steps:
-              - name: awscliinstall
+              - name: EnsureAwsCli
                 action: ExecuteBash
                 inputs:
                   commands:
-                    - "curl \"https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip\" -o \"awscliv2.zip\""
-                    - "sudo apt install unzip -y"
-                    - "unzip awscliv2.zip"
-                    - "sudo ./aws/install"
-              - name: HelloWorldStep
+                    - |
+                      if ! command -v aws >/dev/null 2>&1; then
+                        echo "AWS CLI not found; installing..."
+                        if command -v dnf >/dev/null 2>&1; then
+                          sudo dnf install -y unzip curl
+                        elif command -v yum >/dev/null 2>&1; then
+                          sudo yum install -y unzip curl
+                        else
+                          sudo apt-get update && sudo apt-get install -y unzip curl
+                        fi
+                        ARCH=$(uname -m)
+                        curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-${!ARCH}.zip" -o "/tmp/awscliv2.zip"
+                        unzip -q /tmp/awscliv2.zip -d /tmp
+                        sudo /tmp/aws/install
+                        rm -rf /tmp/aws /tmp/awscliv2.zip
+                      fi
+              - name: DownloadAndRunScripts
                 action: ExecuteBash
                 inputs:
                   commands:
                     - "mkdir -p /tmp/scripts"
-                    - "echo Owner: ${owner}"
-                    - "echo Environment: ${environment}"
-                    - "aws s3 cp s3://awsbucketforttn/imagebuilder/scripts/ /tmp/scripts/ --recursive --region us-east-1"
-                    - "echo ${iamStack}"
-                    - "ls -lar"
-                    - "bash /tmp/scripts/main.sh"
+                    - "aws s3 cp s3://${ScriptsBucket}/${ScriptsPrefix}/ /tmp/scripts/ --recursive --region ${AWS::Region}"
+                    - "find /tmp/scripts -type f -name '*.sh' -exec chmod +x {} +"
+                    - "HARDENING_PROFILE='${HardeningProfile}' WEB_SERVER='${WebServer}' bash /tmp/scripts/main.sh"
+              - name: RebootAfterHardening
+                action: Reboot
+                inputs:
+                  delaySeconds: 0
+          - name: validate
+            steps:
+              - name: ValidateAndUploadCompliance
+                action: ExecuteBash
+                inputs:
+                  commands:
+                    - "HARDENING_PROFILE='${HardeningProfile}' WEB_SERVER='${WebServer}' LOGS_BUCKET='${LogsBucket}' STACK_NAME='${AWS::StackName}' AWS_REGION='${AWS::Region}' bash /tmp/scripts/hardening/verify-compliance.sh"
+          - name: test
+            steps:
+              - name: VerifyBootedGoldenAmi
+                action: ExecuteBash
+                inputs:
+                  commands:
+                    - "sudo sshd -t"
+                    - "sudo systemctl is-enabled amazon-ssm-agent"
+                    - "sudo systemctl is-active amazon-ssm-agent"
+                    - "sudo systemctl is-enabled auditd"
+                    - "sudo systemctl is-enabled chronyd"
+              - name: VulnerabilityScanGate
+                action: ExecuteBash
+                inputs:
+                  commands:
+                    - "aws s3 cp s3://${ScriptsBucket}/${ScriptsPrefix}/hardening/vuln-scan.sh /tmp/vuln-scan.sh --region ${AWS::Region}"
+                    - "chmod +x /tmp/vuln-scan.sh"
+                    - "HARDENING_PROFILE='${HardeningProfile}' FAIL_ON_CVE='${FailOnCveSeverity}' LOGS_BUCKET='${LogsBucket}' STACK_NAME='${AWS::StackName}' AWS_REGION='${AWS::Region}' bash /tmp/vuln-scan.sh"
+                    - "rm -f /tmp/vuln-scan.sh"
       Tags:
-        Project: "ImageBuilder"
-        Environment: "Dev"
-
-
+        owner: !Ref owner
+        managed_by: !Ref ownerOrg
+        environment: !Ref environment
+        hardening_profile: !Ref HardeningProfile
 
   recipe0:
+    Type: AWS::ImageBuilder::ImageRecipe
     DependsOn: component0
-    Type: "AWS::ImageBuilder::ImageRecipe"
     Properties:
-      Name: "poc-recipe"
-      Version: !Ref version
-      ParentImage: !Ref ParentImage
-      Description: "description"
+      Name: !Sub "${AWS::StackName}-recipe"
+      Version: !Ref Version
+      ParentImage: !If
+        - HasCustomParent
+        - !Ref ParentImage
+        - !Sub "arn:aws:imagebuilder:${AWS::Region}:aws:image/amazon-linux-2023-${Architecture}/x.x.x"
+      WorkingDirectory: "/tmp"
+      Description: !Sub "Amazon Linux 2023 (${Architecture}) Golden AMI with ${HardeningProfile} hardening"
       Components:
-        - ComponentArn: !Ref ComponentArn
+        - ComponentArn: !GetAtt component0.Arn
+      BlockDeviceMappings:
+        - DeviceName: "/dev/xvda"
+          Ebs:
+            VolumeSize: !Ref RootVolumeSize
+            VolumeType: gp3
+            Encrypted: !Equals [!Ref EncryptRootVolume, "true"]
+            DeleteOnTermination: true
+      Tags:
+        owner: !Ref owner
+        managed_by: !Ref ownerOrg
+        environment: !Ref environment
+        hardening_profile: !Ref HardeningProfile
 
   distribution0:
-    Type: "AWS::ImageBuilder::DistributionConfiguration"
+    Type: AWS::ImageBuilder::DistributionConfiguration
     Properties:
-      Name: "ImageBuilderDistributionv3"
-      Description: "distribution for multi account sharing"
+      Name: !Sub "${AWS::StackName}-distribution"
+      Description: Golden AMI naming and optional cross-account distribution
       Distributions:
-        - Region: "us-east-1"
+        - Region: !Ref AWS::Region
           AmiDistributionConfiguration:
-            Name: "ImageBuilderPOC {{ imagebuilder:buildDate }}"
-            Description: "Set launch permissions and specify a license configuration for destination Region."
-            LaunchPermissionConfiguration:
-              UserIds:
-                - !Sub ${AWS::AccountId}
-            TargetAccountIds:
-              - "423623871737"
+            Name: !Sub "${AWS::StackName}-${HardeningProfile} {{ imagebuilder:buildDate }}"
+            Description: !Sub "Automated AL2023 (${HardeningProfile}) Golden AMI"
+            LaunchPermissionConfiguration: !If
+              - HasTargetAccount
+              - UserIds:
+                  - !Ref AWS::AccountId
+                  - !Ref TargetAccountId
+              - !Ref AWS::NoValue
+            TargetAccountIds: !If
+              - HasTargetAccount
+              - - !Ref AWS::AccountId
+                - !Ref TargetAccountId
+              - !Ref AWS::NoValue
+      Tags:
+        owner: !Ref owner
+        managed_by: !Ref ownerOrg
+        environment: !Ref environment
+        hardening_profile: !Ref HardeningProfile
 
   pipeline0:
-    Type: "AWS::ImageBuilder::ImagePipeline"
+    Type: AWS::ImageBuilder::ImagePipeline
     DependsOn: recipe0
     Properties:
-      Name: "poc-pipeline-cfmm"
-      Description: "this is an pipleine for the image builder poc"
+      Name: !Sub "${AWS::StackName}-pipeline"
+      Description: !Sub "Automated EC2 Image Builder pipeline (${HardeningProfile})"
       ImageRecipeArn: !GetAtt recipe0.Arn
       InfrastructureConfigurationArn: !GetAtt infra0.Arn
       DistributionConfigurationArn: !GetAtt distribution0.Arn
+      ImageTestsConfiguration:
+        ImageTestsEnabled: true
+        TimeoutMinutes: 60
+      ImageScanningConfiguration:
+        ImageScanningEnabled: !Equals [!Ref EnableInspectorScan, "true"]
+      Schedule:
+        ScheduleExpression: !Ref ScheduleExpression
+        PipelineExecutionStartCondition: EXPRESSION_MATCH_ONLY
+      Tags:
+        owner: !Ref owner
+        managed_by: !Ref ownerOrg
+        environment: !Ref environment
+        hardening_profile: !Ref HardeningProfile
+
+  lifecycle0:
+    Type: AWS::ImageBuilder::LifecyclePolicy
+    Condition: CreateLifecyclePolicy
+    DependsOn: recipe0
+    Properties:
+      Name: !Sub "${AWS::StackName}-lifecycle"
+      Description: Retain latest Golden AMIs and expire older images and EBS snapshots
+      Status: ENABLED
+      ResourceType: AMI_IMAGE
+      ExecutionRole: !ImportValue
+        Fn::Sub: "${iamStack}-lifecycle-role-arn"
+      PolicyDetails:
+        - Action:
+            Type: DELETE
+          IncludeResources:
+            Amis: true
+            Snapshots: true
+          Filter:
+            Type: AGE
+            Value: !Ref LifecycleRetentionDays
+            Unit: DAYS
+          RetainAtLeast: !Ref LifecycleRetainCount
+          ExclusionRules:
+            Amis:
+              IsPublic: true
+      ResourceSelection:
+        Recipes:
+          - Name: !Sub "${AWS::StackName}-recipe"
+            SemanticVersion: !Ref Version
+      Tags:
+        owner: !Ref owner
+        managed_by: !Ref ownerOrg
+        environment: !Ref environment
+        hardening_profile: !Ref HardeningProfile
+
+Outputs:
+  PipelineArn:
+    Description: ARN of the Image Builder pipeline
+    Value: !GetAtt pipeline0.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-pipeline-arn"
+  ImageRecipeArn:
+    Description: ARN of the Image Builder recipe
+    Value: !GetAtt recipe0.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-recipe-arn"
+  HardeningProfile:
+    Description: Configured hardening baseline profile
+    Value: !Ref HardeningProfile
+  InfrastructureConfigurationArn:
+    Description: ARN of the Image Builder infrastructure configuration
+    Value: !GetAtt infra0.Arn
+  DistributionConfigurationArn:
+    Description: ARN of the Image Builder distribution configuration
+    Value: !GetAtt distribution0.Arn
